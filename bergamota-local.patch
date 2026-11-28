@@ -117,7 +117,7 @@ index aa6d870..272d191 100644
              }
              if (s.video.layout == "single") {
 diff --git a/frontend/player.cpp b/frontend/player.cpp
-index bda6585..f1c7709 100644
+index bda6585..83b4dab 100644
 --- a/frontend/player.cpp
 +++ b/frontend/player.cpp
 @@ -183,11 +183,14 @@ private:
@@ -243,7 +243,7 @@ index bda6585..f1c7709 100644
  } // namespace
  
  #ifdef __ANDROID__
-@@ -723,6 +801,43 @@ int main(int argc, char **argv) {
+@@ -723,6 +801,46 @@ int main(int argc, char **argv) {
                  std::lock_guard g(input_lock);
                  handlers.input = input;
              }
@@ -275,7 +275,10 @@ index bda6585..f1c7709 100644
 +                    }
 +                }
 +                if (!steps.empty()) {
++                    const size_t next_before = next;
 +                    while (next < steps.size() && steps[next].frame <= handlers.vblanks) current = steps[next++];
++                    if (next != next_before && SDL_getenv("RUNTIME_LATPROBE"))
++                        std::printf("lat replay vb=%llu buttons=%x x=%.1f y=%.1f\n", (unsigned long long)handlers.vblanks, current.buttons, current.x, current.y);
 +                    handlers.input.buttons = current.buttons;
 +                    handlers.input.circle_x = current.x;
 +                    handlers.input.circle_y = current.y;
@@ -287,7 +290,7 @@ index bda6585..f1c7709 100644
              recorder.take(handlers.vblanks, handlers.input);
              if (!cheats_on.empty() && handlers.vblanks != cheat_blank) {
                  cheat_blank = handlers.vblanks;
-@@ -740,6 +855,7 @@ int main(int argc, char **argv) {
+@@ -740,6 +858,7 @@ int main(int argc, char **argv) {
                  port_ui->blank(system.memory, handlers.vblanks);
              }
              handlers.tick(system);
@@ -295,7 +298,69 @@ index bda6585..f1c7709 100644
              feed_sound(sound, handlers.audio.output, tally.starved);
              return quit.load(std::memory_order_relaxed);
          });
-@@ -851,7 +967,13 @@ int main(int argc, char **argv) {
+@@ -777,6 +896,38 @@ int main(int argc, char **argv) {
+     // one was and the other way round; pressed again, back
+     bool swapped = false, l2_held = false;
+     while (!quit) {
++        // local: paced, the refresh the last frame went to began: from here the
++        // newest input and frame go to the next one
++        if (settings.video.vsync) presenter.wait_shown();
++        // local: the depth fits the GPU (tools/patch_pace2.py): refreshes missed
++        // (3 in a second) let one more present be on its way; back once the GPU
++        // was under 45 % busy for 3 seconds. RUNTIME_PACE_DEPTH=0/1 fixed
++        if (settings.video.vsync && presenter.paced()) {
++            static const char *fixed_depth = SDL_getenv("RUNTIME_PACE_DEPTH");
++            static auto last_shown = std::chrono::steady_clock::now(), second_at = last_shown;
++            static int late = 0, calm = 0;
++            static double gpu_before = vulkan.stats.gpu_seconds;
++            static const bool tell_depth = SDL_getenv("RUNTIME_LATPROBE") != nullptr;
++            const auto at = std::chrono::steady_clock::now();
++            if (std::chrono::duration<double>(at - last_shown).count() > 1.5 / 59.83) late++;
++            last_shown = at;
++            const double span = std::chrono::duration<double>(at - second_at).count();
++            if (fixed_depth) {
++                presenter.set_depth(std::atoi(fixed_depth) > 0 ? 1 : 0);
++            } else if (span >= 1.0) {
++                const double gpu_now = vulkan.stats.gpu_seconds, busy = (gpu_now - gpu_before) / span;
++                gpu_before = gpu_now;
++                calm = busy < 0.45 ? calm + 1 : 0;
++                int depth = presenter.depth();
++                if (depth == 0 && late >= 3) depth = 1, calm = 0;
++                else if (depth == 1 && calm >= 3) depth = 0;
++                if (depth != presenter.depth()) {
++                    if (tell_depth) std::printf("pace depth %d (late %d, gpu %.0f %%)\n", depth, late, busy * 100);
++                    presenter.set_depth(depth);
++                }
++                late = 0, second_at = at;
++            }
++        }
+         SDL_Event event;
+         int window_w = 0, window_h = 0; // in its points, for the touch controls
+         SDL_GetWindowSize(window, &window_w, &window_h);
+@@ -844,6 +995,22 @@ int main(int argc, char **argv) {
+             std::lock_guard g(input_lock);
+             input = now;
+         }
++        // local (tests): RUNTIME_LATPROBE=1, when the input changes and the pictures after it
++        static const bool latprobe = SDL_getenv("RUNTIME_LATPROBE") != nullptr;
++        static double latprobe_until = 0;
++        auto latprobe_wall = [] { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); };
++        if (latprobe) {
++            static uint32_t last_buttons = 0;
++            static int last_x = 0, last_y = 0;
++            const int cx = now.circle_x > 0.5f ? 1 : now.circle_x < -0.5f ? -1 : 0;
++            const int cy = now.circle_y > 0.5f ? 1 : now.circle_y < -0.5f ? -1 : 0;
++            if (now.buttons != last_buttons || cx != last_x || cy != last_y) {
++                const double w = latprobe_wall();
++                std::printf("lat in w=%.4f vb=%llu buttons=%x x=%d y=%d\n", w, (unsigned long long)handlers.vblanks, now.buttons, cx, cy);
++                latprobe_until = w + 1.5;
++                last_buttons = now.buttons, last_x = cx, last_y = cy;
++            }
++        }
+ 
+         // the frames the GPU finished, a vertical blank's pictures each
+         // blank, shown in order; two blanks' waiting at most (a screen
+@@ -851,7 +1018,13 @@ int main(int argc, char **argv) {
          const int parts = between_parts(settings, window);
          vulkan.between = parts;
          for (Frame f; handlers.gpu->next_frame(f);) waiting.push_back(std::move(f));
@@ -310,7 +375,7 @@ index bda6585..f1c7709 100644
          // without the display's refreshes to wait for, a blank's later
          // pictures each a part of a blank after the one before
          if (!waiting.empty() && waiting.front().part > 0 && !settings.video.vsync) {
-@@ -862,10 +984,26 @@ int main(int argc, char **argv) {
+@@ -862,10 +1035,60 @@ int main(int argc, char **argv) {
              }
          }
          bool fresh = !waiting.empty();
@@ -327,7 +392,41 @@ index bda6585..f1c7709 100644
 +            const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
 +            double hz = mode && mode->refresh_rate > 0 ? mode->refresh_rate : 60.0;
 +            hz /= std::max(1L, std::lround(hz / 60.0));
-+            if (std::abs(hz - 59.83) < 1.5) {
++            if (std::abs(hz - 59.83) < 1.5 && presenter.paced()) {
++                // local: paced, the game's clock set by when its frames come: each
++                // a few ms before the refresh takes it (the target grows with how
++                // much they wander), none kept in reserve a whole refresh
++                static double integral = 0, mean_age = 0, wander = 2, fixed_target = -1;
++                static int told = 0;
++                static double sum_age = 0, sum_target = 0;
++                static int n_age = 0, misses = 0;
++                if (fixed_target < 0) fixed_target = SDL_getenv("RUNTIME_PACE_MS") ? std::atof(SDL_getenv("RUNTIME_PACE_MS")) : 0;
++                const double now_s = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++                double trim;
++                double target = fixed_target > 0 ? fixed_target : std::clamp(2.0 + 3.0 * wander, 3.0, 12.0);
++                if (!fresh) {
++                    trim = 0.003; // nothing came: the game a little sooner
++                    misses++;
++                } else {
++                    const double age = showing.arrived > 0 ? (now_s - showing.arrived) * 1000.0 : target;
++                    if (waiting.empty() && age < 40) {
++                        wander = 0.98 * wander + 0.02 * std::abs(age - mean_age);
++                        mean_age = 0.98 * mean_age + 0.02 * age;
++                    }
++                    const double err = age - target; // over 0: it waited longer than it needs
++                    integral = std::clamp(integral + 0.000002 * err, -0.002, 0.002);
++                    trim = -(0.00015 * err + integral);
++                    sum_age += age, sum_target += target, n_age++;
++                }
++                trim = std::clamp(trim, -0.004, 0.004);
++                handlers.vblank_ticks.store(uint64_t(double(CPU_CLOCK_HZ) / hz * (1.0 - trim)), std::memory_order_relaxed);
++                static const bool tell = SDL_getenv("RUNTIME_LATPROBE") != nullptr;
++                if (tell && ++told >= 60) {
++                    std::printf("pace age %.1f ms, target %.1f ms, misses %d, trim %.4f\n", n_age ? sum_age / n_age : 0.0,
++                                n_age ? sum_target / n_age : 0.0, misses, trim);
++                    told = 0, sum_age = 0, sum_target = 0, n_age = 0, misses = 0;
++                }
++            } else if (std::abs(hz - 59.83) < 1.5) {
 +                const size_t left = waiting.size();
 +                const double trim = left == 0 ? 0.002 : left >= 2 ? -0.002 : 0.0;
 +                handlers.vblank_ticks.store(uint64_t(double(CPU_CLOCK_HZ) / hz * (1.0 - trim)), std::memory_order_relaxed);
@@ -337,7 +436,7 @@ index bda6585..f1c7709 100644
          } else if (!settings.video.vsync && !overlay.open) {
              // nothing new, and no refresh to wait for
              SDL_Delay(1);
-@@ -958,8 +1096,10 @@ int main(int argc, char **argv) {
+@@ -958,8 +1181,10 @@ int main(int argc, char **argv) {
              frontend::place(view, layout, panel, settings.video.panel_size, settings.video.panel_corner, scene ? scene->lift : 0.0f);
          } else {
              ui_up = false;
@@ -349,6 +448,23 @@ index bda6585..f1c7709 100644
          // in the window's pixels, eased from the layout before (a swap too:
          // each screen moves to the other's place)
          frontend::in_window(view);
+@@ -980,8 +1205,16 @@ int main(int argc, char **argv) {
+             const bool thin = o == "thin" || (o == "auto" && vulkan.scale.load() > 1.01f);
+             vulkan.outlines = o == "none" ? 2 : thin ? 1 : 0;
+         }
++        const auto latprobe_before = std::chrono::steady_clock::now();
+         presenter.present(fresh ? &showing : nullptr, view,
+                           [](VkCommandBuffer cmd) { ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd); });
++        if (latprobe && fresh) {
++            const double w = latprobe_wall();
++            if (w < latprobe_until)
++                std::printf("lat fr n=%llu vb=%llu w=%.4f left=%zu pres=%.2f\n", (unsigned long long)showing.number,
++                            (unsigned long long)handlers.vblanks, w, waiting.size(),
++                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - latprobe_before).count());
++        }
+         if (changed) apply();
+ 
+         auto done = std::chrono::steady_clock::now();
 diff --git a/frontend/settings.h b/frontend/settings.h
 index eb19a7b..3de7f29 100644
 --- a/frontend/settings.h
@@ -365,6 +481,19 @@ index eb19a7b..3de7f29 100644
          std::string layout = "both";
          // the single screen's panel: its size (of the bottom screen's own,
          // the top screen's height being 240) and the corner it sits in
+diff --git a/include/runtime/gpu.h b/include/runtime/gpu.h
+index 91fa7ac..ebe0b5f 100644
+--- a/include/runtime/gpu.h
++++ b/include/runtime/gpu.h
+@@ -35,6 +35,8 @@ struct Frame {
+     int set = -1;
+     uint32_t size[2][2]{};
+     uint64_t ready = 0;
++    // local: when it was handed on (steady clock, seconds), for the player's pacing
++    double arrived = 0;
+ };
+ 
+ struct Gpu {
 diff --git a/include/runtime/memory.h b/include/runtime/memory.h
 index 8084db7..bda584f 100644
 --- a/include/runtime/memory.h
@@ -424,6 +553,35 @@ index 00fdcb5..3d90d6e 100644
      } profile;
      // where it ran, by the address it entered at
      std::map<uint32_t, uint64_t> interpreted_at;
+diff --git a/include/runtime/vulkan_presenter.h b/include/runtime/vulkan_presenter.h
+index fb49d37..25cb502 100644
+--- a/include/runtime/vulkan_presenter.h
++++ b/include/runtime/vulkan_presenter.h
+@@ -65,6 +65,14 @@ public:
+     // shows frame (null: the last one again) in the window, then overlay
+     // records onto it (inside its rendering)
+     void present(const Frame *frame, const View &view, const std::function<void(VkCommandBuffer)> &overlay);
++    // local: with vsync and VK_KHR_present_wait, waits until the last frame
++    // presented is on the screen (a refresh just began); paced(): it does
++    void wait_shown();
++    bool paced() const { return paced_; }
++    // local: how many presents may still be on their way when wait_shown
++    // returns (0: the last one is on the screen; 1: the one before it)
++    void set_depth(int depth) { depth_ = depth; }
++    int depth() const { return depth_; }
+ 
+     // for Dear ImGui's Vulkan backend
+     VkInstance instance() const;
+@@ -109,6 +117,9 @@ private:
+         size_t pool_at = 0;
+     } flight_[2];
+     int at_ = 0;
++    bool paced_ = false;      // local: vsync with present ids to wait for
++    int depth_ = 0;           // local: presents left on their way (set_depth)
++    uint64_t present_id_ = 0; // the last one given, on this swapchain
+     VkCommandPool commands_ = VK_NULL_HANDLE;
+     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
+     VkPipelineLayout layout_ = VK_NULL_HANDLE;
 diff --git a/launcher/main.cpp b/launcher/main.cpp
 index 5f1737e..fa14e1d 100644
 --- a/launcher/main.cpp
@@ -510,6 +668,18 @@ index 0a007c0..919c3f8 100644
          for (size_t page = start >> PAGE_BITS; page <= (stop - 1) >> PAGE_BITS; page++) {
              if (!guarded(page, write)) table[page] = from[page];
          }
+diff --git a/src/pica/pica.cpp b/src/pica/pica.cpp
+index aa229a1..13fb4c2 100644
+--- a/src/pica/pica.cpp
++++ b/src/pica/pica.cpp
+@@ -388,6 +388,7 @@ void Pica::vblank() {
+ 
+ void Pica::push_frame(Frame frame) {
+     frame.busy = busy;
++    frame.arrived = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+     std::lock_guard g(frames_lock_);
+     frames_.push_back(std::move(frame));
+     // nobody taking them (a run without a window): the oldest go
 diff --git a/src/services/fs.cpp b/src/services/fs.cpp
 index e9ca48c..e2d755c 100644
 --- a/src/services/fs.cpp
@@ -576,8 +746,113 @@ index 2dbbcf9..aac2fc4 100644
      } else {
          thread.context.r[0] = result::NOT_IMPLEMENTED;
      }
+diff --git a/src/vk/between.cpp b/src/vk/between.cpp
+index 3137382..0d796c9 100644
+--- a/src/vk/between.cpp
++++ b/src/vk/between.cpp
+@@ -4,6 +4,9 @@
+ 
+ #include "impl.h"
+ 
++#include <cstdio>
++#include <cstdlib>
++
+ namespace runtime {
+ 
+ using Impl = VulkanRenderer::Impl;
+@@ -128,18 +131,71 @@ void Impl::pair_frame() {
+         }
+     }
+     // a pair that jumps is no pair; how far its vertices may move
++    // (kampf-schnitt) and the frame as a whole: when as much of it jumps as
++    // moves the usual way, the camera cut, and nothing that moves is put
++    // between (a model near the middle in both shots moved less than the
++    // jump test asks, was drawn halfway between the two cameras and showed
++    // as a stretched shred for a picture or two)
++    static const bool cut_off = std::getenv("RUNTIME_NO_CUT") != nullptr;
++    static const bool cut_log = std::getenv("RUNTIME_BETWEEN_LOG") != nullptr;
+     limits.assign(ops_now.size(), 1e9f);
++    size_t jumped = 0, moving = 0, standing = 0, alone = 0, n_jumped = 0, n_moving = 0;
++    thread_local std::vector<size_t> kept_pairs; // (kampf-schnitt2) paired, not jumped
++    kept_pairs.clear();
+     for (size_t i = 0; i < ops_now.size(); i++) {
+         const Op &op = ops_now[i];
++        if (op.kind != Op::Draw) continue;
++        const size_t weight = op.gpu ? (op.gpu->stride ? op.gpu->inputs.size() / op.gpu->stride : 0) : op.vertices.size();
+         const Op *before = pairs[i];
+-        if (!before) continue;
++        if (!before) {
++            alone += weight;
++            continue;
++        }
+         if (jumps(*before, op)) {
+             pairs[i] = nullptr;
+-        } else if (!op.gpu) {
++            jumped += weight, n_jumped++;
++            continue;
++        }
++        if (!op.gpu) {
+             limits[i] = jump_limit(before->vertices, op.vertices);
+         } else if (!before->gpu->samples.empty() && !op.gpu->samples.empty()) {
+             limits[i] = jump_limit(before->gpu->samples, op.gpu->samples);
+         }
++        kept_pairs.push_back(i);
++    }
++    // (kampf-schnitt2) how far the kept pairs moved only matters when two or
++    // more jumped (else it is no cut): moved() over every CPU draw's vertices
++    // each frame cost the console's CPU enough to skip pictures between
++    if ((n_jumped >= 2 && !cut_off) || cut_log) {
++        for (size_t i : kept_pairs) {
++            const Op &op = ops_now[i];
++            const Op *before = pairs[i];
++            const size_t weight = op.gpu ? (op.gpu->stride ? op.gpu->inputs.size() / op.gpu->stride : 0) : op.vertices.size();
++            float far = 0;
++            if (!op.gpu) {
++                far = moved(before->vertices, op.vertices);
++            } else if (!before->gpu->samples.empty() && !op.gpu->samples.empty()) {
++                far = moved(before->gpu->samples, op.gpu->samples);
++            }
++            if (far > 0.004f) {
++                moving += weight, n_moving++;
++            } else {
++                standing += weight;
++            }
++        }
++    }
++    const bool cut = !cut_off && n_jumped >= 2 && jumped >= moving && (jumped + alone) * 4 >= jumped + alone + moving + standing;
++    if (cut) {
++        // all of them: one that seems to stand (its few sampled vertices behind
++        // the eye or off the screen in both shots, which the jump test leaves
++        // out) is as likely another shot's; one that truly stands is drawn the
++        // same unpaired
++        pairs.assign(ops_now.size(), nullptr);
++        limits.assign(ops_now.size(), 1e9f);
++    }
++    if (cut_log) {
++        std::fprintf(stderr, "between: frame %llu blank %llu vertices jumped %zu (%zu draws) moving %zu (%zu draws) standing %zu alone %zu%s\n",
++                     (unsigned long long)top_frames, (unsigned long long)blanks, jumped, n_jumped, moving, n_moving, standing, alone, cut ? " CUT" : "");
+     }
+     // one thing drawn more than once is put between one way or not at all:
+     // the draws at the same places now (a few of their vertices, rounded), to
+@@ -469,6 +525,16 @@ void Impl::frame_end(uint32_t output) {
+     between_ready = false;
+     bool drew = std::any_of(ops_now.begin(), ops_now.end(), [](const Op &op) { return op.kind == Op::Draw; });
+     const int pictures = span * std::clamp(between, 0, PARTS);
++    // (kampf-kalt) a frame with draws shaded on the CPU meanwhile (their
++    // shader not made yet) drawn again came out with parts of its figures
++    // missing (outlines only, a face torn): shown as it is instead
++    static const bool between_cold = std::getenv("RUNTIME_BETWEEN_COLD") != nullptr;
++    const uint32_t fallbacks = cpu_fallbacks;
++    cpu_fallbacks = 0;
++    if (fallbacks && !between_cold) {
++        if (std::getenv("RUNTIME_BETWEEN_LOG")) std::fprintf(stderr, "between: frame %llu blank %llu cpu %u: shown as it is\n", (unsigned long long)top_frames, (unsigned long long)blanks, fallbacks);
++        drew = false;
++    }
+     if (drew && pictures > 1 && last_pica) {
+         pair_frame();
+         bool kept = true;
 diff --git a/src/vk/device.cpp b/src/vk/device.cpp
-index fe3877c..dfc1e4b 100644
+index fe3877c..b64f4cb 100644
 --- a/src/vk/device.cpp
 +++ b/src/vk/device.cpp
 @@ -1,3 +1,8 @@
@@ -600,7 +875,7 @@ index fe3877c..dfc1e4b 100644
          std::fprintf(stderr, "vulkan: %s, Vulkan %u.%u, driver %08x\n", p.deviceName, VK_API_VERSION_MAJOR(p.apiVersion),
                       VK_API_VERSION_MINOR(p.apiVersion), p.driverVersion);
      }
-@@ -198,6 +207,26 @@ bool Impl::init() {
+@@ -198,6 +207,50 @@ bool Impl::init() {
      if (api_version < VK_API_VERSION_1_3) extensions.insert(extensions.end(), std::begin(BEFORE_1_3), std::end(BEFORE_1_3));
      if (api_version < VK_API_VERSION_1_2) extensions.insert(extensions.end(), std::begin(BEFORE_1_2), std::end(BEFORE_1_2));
      if (can_present) extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
@@ -624,10 +899,34 @@ index fe3877c..dfc1e4b 100644
 +            }
 +        }
 +    }
++    // local: present id + wait, for a window with vsync (RUNTIME_NO_PACE=1: without)
++    VkPhysicalDevicePresentIdFeaturesKHR present_id_on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
++    VkPhysicalDevicePresentWaitFeaturesKHR present_wait_on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
++    if (can_present && !std::getenv("RUNTIME_NO_PACE")) {
++        auto named = [&](const char *e) { return std::find(device_extensions.begin(), device_extensions.end(), std::string(e)) != device_extensions.end(); };
++        if (named(VK_KHR_PRESENT_ID_EXTENSION_NAME) && named(VK_KHR_PRESENT_WAIT_EXTENSION_NAME)) {
++            VkPhysicalDevicePresentIdFeaturesKHR can_id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
++            VkPhysicalDevicePresentWaitFeaturesKHR can_wait{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
++            can_id.pNext = &can_wait;
++            VkPhysicalDeviceFeatures2 ask{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
++            ask.pNext = &can_id;
++            vkGetPhysicalDeviceFeatures2(physical, &ask);
++            if (can_id.presentId && can_wait.presentWait) {
++                extensions.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
++                extensions.push_back(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
++                present_id_on.presentId = VK_TRUE;
++                present_wait_on.presentWait = VK_TRUE;
++                present_id_on.pNext = &present_wait_on;
++                present_wait_on.pNext = features.pNext;
++                features.pNext = &present_id_on;
++                present_wait = true;
++            }
++        }
++    }
      VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
      dci.pNext = &features;
      dci.queueCreateInfoCount = 1;
-@@ -386,6 +415,11 @@ bool Impl::init() {
+@@ -386,6 +439,11 @@ bool Impl::init() {
          translator = std::make_unique<Translator>(device, [this](uint64_t key, bool has_depth, VkShaderModule vertex, const uint32_t *shape) {
              return make_pipeline(key, has_depth, vertex, shape);
          }, store_outputs);
@@ -639,7 +938,7 @@ index fe3877c..dfc1e4b 100644
      }
      begin();
      blank = image(1, 1, VK_FORMAT_R8G8B8A8_UNORM, false);
-@@ -702,8 +736,48 @@ VkDeviceSize Impl::take(Buffer &ring, VkDeviceSize &at, VkDeviceSize size, VkDev
+@@ -702,8 +760,48 @@ VkDeviceSize Impl::take(Buffer &ring, VkDeviceSize &at, VkDeviceSize size, VkDev
      return where;
  }
  
@@ -688,7 +987,7 @@ index fe3877c..dfc1e4b 100644
      vkDeviceWaitIdle(device);
      translator.reset();
      if (pipeline_cache) {
-@@ -724,6 +798,12 @@ void Impl::shutdown() {
+@@ -724,6 +822,12 @@ void Impl::shutdown() {
      for (auto &[k, t] : textures) destroy(t.image);
      destroy(blank);
      for (auto &[k, pipe] : pipelines) vkDestroyPipeline(device, pipe, nullptr);
@@ -801,7 +1100,7 @@ index efa8490..cc6f625 100644
      return pipe;
  }
 diff --git a/src/vk/impl.h b/src/vk/impl.h
-index e594d03..8182836 100644
+index e594d03..5c4c1c7 100644
 --- a/src/vk/impl.h
 +++ b/src/vk/impl.h
 @@ -22,6 +22,7 @@
@@ -860,7 +1159,15 @@ index e594d03..8182836 100644
      VkPipelineCache pipeline_cache = VK_NULL_HANDLE; // kept on disk with the translated shaders
      // the game's vertex programs as shaders of their own (translate.h);
      // RUNTIME_NO_TRANSLATE=1 keeps the interpreter
-@@ -378,7 +420,8 @@ struct VulkanRenderer::Impl {
+@@ -332,6 +374,7 @@ struct VulkanRenderer::Impl {
+     VkDeviceSize output_at = 0;
+     uint64_t output_turn = 1;
+     bool store_outputs = false; // the device lets vertex shaders write
++    bool present_wait = false;  // local: VK_KHR_present_id + present_wait on (the player's pacing)
+     bool bc_textures = false;   // and samples BC1, BC3 and BC7 (HD textures as DDS)
+     // the GPU's own time: a timestamp at each command buffer's start and end,
+     // and a pair around each part (gpu_open, gpu_close): the passes that
+@@ -378,8 +421,13 @@ struct VulkanRenderer::Impl {
      // by the GPU interpreting the program: a GPU that is slow at that (a
      // Mali, told by its vertex shaders not writing), or RUNTIME_CPU_UNTIL_MADE=1.
      // not_made: render() left such a draw to the CPU's stage
@@ -868,9 +1175,14 @@ index e594d03..8182836 100644
 +    // (local: also on an integrated GPU, device.cpp; RUNTIME_CPU_UNTIL_MADE=0 for not)
 +    bool cpu_until_made = std::getenv("RUNTIME_CPU_UNTIL_MADE") && std::getenv("RUNTIME_CPU_UNTIL_MADE")[0] != '0';
      bool not_made = false;
++    // (kampf-kalt) draws of this game frame that went to the CPU's stage
++    // because their program's shader was not made yet: no frames between
++    // for such a frame (between.cpp, frame_end)
++    uint32_t cpu_fallbacks = 0;
      const VkImageView *forced_views = nullptr;
      // in a replay, a buffer read as a texture is read from its between image
-@@ -589,7 +632,9 @@ struct VulkanRenderer::Impl {
+     std::unordered_map<VkImageView, VkImageView> between_views;
+@@ -589,7 +637,9 @@ struct VulkanRenderer::Impl {
      // -- pipelines ---------------------------------------------------------------
  
      VkPipeline pipeline(uint64_t key, bool has_depth);
@@ -881,8 +1193,82 @@ index e594d03..8182836 100644
      // the shape of a draw's state for the fragment shader (pica.frag): a
      // pipeline made for it leaves out what it does not use (RUNTIME_GENERIC_FRAG=1:
      // the one shader for all, to compare)
+diff --git a/src/vk/present.cpp b/src/vk/present.cpp
+index 18d100a..8f22f76 100644
+--- a/src/vk/present.cpp
++++ b/src/vk/present.cpp
+@@ -5,6 +5,8 @@
+ #include "impl.h"
+ 
+ #include <algorithm>
++#include <cstdio>
++#include <cstdlib>
+ 
+ namespace runtime {
+ 
+@@ -324,6 +326,13 @@ bool VulkanPresenter::make_swapchain(const View &view) {
+     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+     ci.surface = surface_;
+     ci.minImageCount = std::max(caps.minImageCount + 1, 3u);
++    // local (tests): RUNTIME_SWAP_IMAGES=n images (fewer: fewer pictures queued for the display)
++    if (const char *n__ = std::getenv("RUNTIME_SWAP_IMAGES")) ci.minImageCount = std::max(caps.minImageCount, uint32_t(std::atoi(n__)));
++    // local: paced (vsync, present ids to wait for): as few images as the surface takes,
++    // the fewer pictures queued for the display
++    paced_ = view.vsync && d.present_wait && !std::getenv("RUNTIME_SWAP_IMAGES");
++    if (paced_) ci.minImageCount = caps.minImageCount;
++    present_id_ = 0;
+     if (caps.maxImageCount) ci.minImageCount = std::min(ci.minImageCount, caps.maxImageCount);
+     ci.imageFormat = format_;
+     ci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+@@ -351,6 +360,9 @@ bool VulkanPresenter::make_swapchain(const View &view) {
+     extent_ = extent;
+     vsync_ = view.vsync;
+     vkGetSwapchainImagesKHR(d.device, swapchain_, &count, nullptr);
++    std::fprintf(stderr, "swapchain: %u images (the surface's least %u), %s%s\n", count, caps.minImageCount,
++                 mode == VK_PRESENT_MODE_FIFO_KHR ? "fifo" : mode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : "immediate",
++                 paced_ ? ", paced by present wait" : "");
+     images_.resize(count);
+     vkGetSwapchainImagesKHR(d.device, swapchain_, &count, images_.data());
+     VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+@@ -370,6 +382,14 @@ bool VulkanPresenter::make_swapchain(const View &view) {
+     return true;
+ }
+ 
++void VulkanPresenter::wait_shown() {
++    if (!paced_ || !swapchain_ || !present_id_ || !error.empty()) return;
++    // local: with a depth, the one that many before the last
++    if (present_id_ <= uint64_t(depth_)) return;
++    // at most a little over two refreshes (a window hidden shows nothing)
++    vkWaitForPresentKHR(renderer_.impl_->device, swapchain_, present_id_ - uint64_t(depth_), 40000000ull);
++}
++
+ void VulkanPresenter::present(const Frame *frame, const View &view, const std::function<void(VkCommandBuffer)> &overlay) {
+     VulkanRenderer::Impl &d = *renderer_.impl_;
+     if (!surface_ || !error.empty()) return;
+@@ -488,12 +508,21 @@ void VulkanPresenter::present(const Frame *frame, const View &view, const std::f
+     pi.swapchainCount = 1;
+     pi.pSwapchains = &swapchain_;
+     pi.pImageIndices = &index;
++    // local: an id to wait for (wait_shown)
++    VkPresentIdKHR pid{VK_STRUCTURE_TYPE_PRESENT_ID_KHR};
++    uint64_t id = present_id_ + 1;
++    if (paced_) {
++        pid.swapchainCount = 1;
++        pid.pPresentIds = &id;
++        pi.pNext = &pid;
++    }
+     VkResult result;
+     {
+         std::lock_guard g(d.queue_lock);
+         vkQueueSubmit(d.queue, 1, &si, f.fence);
+         result = vkQueuePresentKHR(d.queue, &pi);
+     }
++    if (paced_ && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) present_id_ = id;
+     if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) extent_ = {}; // made again next time
+     if (result == VK_ERROR_SURFACE_LOST_KHR) surface_changed();
+     at_ ^= 1;
 diff --git a/src/vk/renderer.cpp b/src/vk/renderer.cpp
-index 804578f..e64e803 100644
+index 804578f..8bf8d7d 100644
 --- a/src/vk/renderer.cpp
 +++ b/src/vk/renderer.cpp
 @@ -64,6 +64,7 @@ void VulkanRenderer::cache_in(const std::string &folder) {
@@ -893,8 +1279,36 @@ index 804578f..e64e803 100644
      // the driver's pipelines from the last run, merged into the cache
      if (FILE *f = open_file(d.cache_folder / "pipelines.bin", "rb")) {
          std::vector<uint8_t> data;
+@@ -109,6 +110,7 @@ void VulkanRenderer::draw(Pica &p, bool indexed) {
+         d.gpu_draw = nullptr;
+         stats.time_render += since(t);
+         if (!d.not_made) return;
++        d.cpu_fallbacks++; // (kampf-kalt)
+         t = clock::now();
+     }
+     d.stage.draw(p, indexed, d.triangles);
+diff --git a/src/vk/screens.cpp b/src/vk/screens.cpp
+index 3cffc23..8c1273c 100644
+--- a/src/vk/screens.cpp
++++ b/src/vk/screens.cpp
+@@ -162,6 +162,15 @@ bool Impl::vblank(Pica &p) {
+     gpu_close(screens_part);
+     submit(false);
+     for (int part = 0; part < parts; part++) shown[part].serial = submitted;
++    // local: a frame for the presenter waits for the GPU there (a semaphore), so
++    // it goes on now rather than a blank later (a blank less between the game
++    // and the screen); one the CPU reads still waits (RUNTIME_LATE_FRAMES=1: all)
++    static const bool late_frames = std::getenv("RUNTIME_LATE_FRAMES") != nullptr;
++    if (!late_frames) {
++        for (int part = 0; part < parts; part++) {
++            if (shown[part].pending && !shown[part].to_cpu) finish_shown(p, shown[part]);
++        }
++    }
+     return true;
+ }
+ 
 diff --git a/src/vk/translate.cpp b/src/vk/translate.cpp
-index a4f4848..5024b43 100644
+index a4f4848..a234fd8 100644
 --- a/src/vk/translate.cpp
 +++ b/src/vk/translate.cpp
 @@ -1,3 +1,6 @@
@@ -904,17 +1318,284 @@ index a4f4848..5024b43 100644
  // The PICA's vertex programs as GLSL (translate.h). Each instruction is
  // decoded here once: its operands, swizzles and mask are written into the
  // code, so the GPU only does the arithmetic. The flow (calls, ifs, loops,
-@@ -317,7 +320,9 @@ std::string translated_shader(const ProgramBlock &program, uint32_t entry, bool
+@@ -136,7 +139,246 @@ std::string u(uint32_t v) { return std::to_string(v) + "u"; }
+ 
+ } // namespace
+ 
++
++namespace {
++
++// local: a program's flow as GLSL's own ifs and loops. The switch on the
++// program counter below is right for any program, but a driver (RADV on an
++// integrated Radeon) takes 15-38 s over one of those: the game ran on the
++// slow CPU path meanwhile, in slow motion. Calls are written out where they
++// are made, an if is an if, a loop a for, a jump forward inside its block
++// an if around what it skips. A program that does not nest that way (a jump
++// back, a block reaching out of the one it is in, a break outside a loop)
++// keeps the switch: fail is set and translate_program() goes on as before.
++struct Structured {
++    const ProgramBlock &p;
++    std::ostringstream s;
++    int budget = 12000; // instructions written, with the calls written out
++    int loops = 0, calls = 0, flags = 0;
++    bool fail = false;
++    int why = 0; // the line here that gave up, and where in the program
++    uint32_t why_pc = 0;
++    void bad(int line, uint32_t pc) { fail = true, why = line, why_pc = pc; }
++
++    void arithmetic(uint32_t pc) {
++        uint32_t w = p.code[pc], op = op_of(w);
++        bool mad = op == MAD || op == MADI;
++        uint32_t desc, dest, src[3] = {}, index[3] = {};
++        if (mad) {
++            desc = p.desc[w & 0x1F];
++            dest = (w >> 24) & 0x1F;
++            src[0] = (w >> 17) & 0x1F;
++            uint32_t i = (w >> 22) & 3;
++            if (op == MADI) src[1] = (w >> 12) & 0x1F, src[2] = (w >> 5) & 0x7F, index[2] = i;
++            else src[1] = (w >> 10) & 0x7F, src[2] = (w >> 5) & 0x1F, index[1] = i;
++        } else {
++            desc = p.desc[w & 0x7F];
++            dest = (w >> 21) & 0x1F;
++            uint32_t i = (w >> 19) & 3;
++            bool inverted = op >= DPHI && op <= SLTI;
++            if (inverted) src[0] = (w >> 14) & 0x1F, src[1] = (w >> 7) & 0x7F, index[1] = i;
++            else src[0] = (w >> 12) & 0x7F, src[1] = (w >> 7) & 0x1F, index[0] = i;
++        }
++        uint32_t mask = desc & 0xF;
++        static constexpr int SHIFT[3] = {5, 14, 23};
++        std::string a = operand(src[0], index[0], (desc >> SHIFT[0]) & 0xFF, (desc >> (SHIFT[0] - 1)) & 1);
++        std::string b = operand(src[1], index[1], (desc >> SHIFT[1]) & 0xFF, (desc >> (SHIFT[1] - 1)) & 1);
++        std::string c = operand(src[2], index[2], (desc >> SHIFT[2]) & 0xFF, (desc >> (SHIFT[2] - 1)) & 1);
++        std::string r;
++        bool two = true; // reads b as well
++        switch (op) {
++        case MAD: case MADI: r = "mul4(a, b) + " + c; break;
++        case ADD: r = "a + b"; break;
++        case MUL: r = "mul4(a, b)"; break;
++        case MAX: r = "pmax(a, b)"; break;
++        case MIN: r = "pmin(a, b)"; break;
++        case DP3: r = "vec4(dp3(a, b))"; break;
++        case DP4: r = "vec4(dp4(a, b))"; break;
++        case DPH: case DPHI: r = "vec4(dp3(a, b) + b.w)"; break;
++        case MOV: r = "a", two = false; break;
++        case FLR: r = "floor(a)", two = false; break;
++        case RCP: r = "vec4(1.0 / a.x)", two = false; break;
++        case RSQ: r = "vec4(1.0 / sqrt(a.x))", two = false; break;
++        case EX2: r = "vec4(exp2(a.x))", two = false; break;
++        case LG2: r = "vec4(log2(a.x))", two = false; break;
++        case SGE: case SGEI: r = "vec4(greaterThanEqual(a, b))"; break;
++        case SLT: case SLTI: r = "vec4(lessThan(a, b))"; break;
++        case DST: case DSTI: r = "vec4(1.0, mul1(a.y, b.y), a.z, b.w)"; break;
++        case LITP:
++            s << "{ vec4 a = " << a << "; cond = bvec2(a.x >= 0.0, a.w >= 0.0);\n";
++            r = "vec4(max(a.x, 0.0), clamp(a.y, -127.9961, 127.9961), 0.0, max(a.w, 0.0))";
++            break;
++        case MOVA:
++            s << "{ vec4 a = " << a << ";";
++            if (mask & 8) s << " address.x = int(a.x);";
++            if (mask & 4) s << " address.y = int(a.y);";
++            s << " }\n";
++            return;
++        case CMP:
++            s << "{ vec4 a = " << a << "; vec4 b = " << b << "; cond = bvec2(compare(" << u((w >> 24) & 7)
++              << ", a.x, b.x), compare(" << u((w >> 21) & 7) << ", a.y, b.y)); }\n";
++            return;
++        default: return; // not one the PICA has
++        }
++        if (dest >= 0x20 || !mask) {
++            if (op == LITP) s << "}\n";
++            return;
++        }
++        std::string to = dest < 0x10 ? "o[" + std::to_string(dest) + "]" : "temp[" + std::to_string(dest - 0x10) + "]";
++        std::string comps;
++        for (int k = 0; k < 4; k++) {
++            if (mask & (8 >> k)) comps += "xyzw"[k];
++        }
++        if (op != LITP) {
++            s << "{ vec4 a = " << a << ";";
++            if (two) s << " vec4 b = " << b << ";";
++        }
++        s << " vec4 r = " << r << "; " << to << (comps.size() == 4 ? "" : "." + comps) << " = r"
++          << (comps.size() == 4 ? "" : "." + comps) << "; }\n";
++    }
++
++    // the instructions from a up to b, run in order; top: the program itself,
++    // over at its END. A jump forward is an if around what it skips; one that
++    // reaches past the end of an if open here (an else: "jump over the rest"
++    // as the last thing of a then) keeps its condition in a flag, its if
++    // closed with the other one and opened again after it
++    struct Jump {
++        uint32_t target;
++        int flag;  // -1: its condition is in the if itself
++        size_t at; // where its if is written
++    };
++    void seq(uint32_t a, uint32_t b, bool top) {
++        std::vector<Jump> open;
++        auto close_at = [&](uint32_t pc) {
++            for (;;) {
++                size_t lowest = open.size();
++                for (size_t i = 0; i < open.size(); i++) {
++                    if (open[i].target == pc) {
++                        lowest = i;
++                        break;
++                    }
++                }
++                if (lowest == open.size()) return;
++                std::vector<Jump> again;
++                for (size_t i = lowest; i < open.size(); i++) {
++                    s << "}\n";
++                    if (open[i].target != pc) again.push_back(open[i]);
++                }
++                open.resize(lowest);
++                for (Jump j : again) {
++                    j.at = size_t(s.tellp());
++                    s << "if (!j" << j.flag << ") {\n";
++                    open.push_back(j);
++                }
++            }
++        };
++        uint32_t pc = a;
++        while (pc < b && !fail) {
++            close_at(pc);
++            uint32_t limit = b;
++            for (const Jump &j : open) {
++                if (j.target < pc) return bad(__LINE__, pc); // into a block
++                limit = std::min(limit, j.target);
++            }
++            if (--budget < 0) return bad(__LINE__, pc);
++            uint32_t w = p.code[pc], op = op_of(w), target = (w >> 10) & 0xFFF, count = w & 0xFF;
++            std::string bit = "((bools >> " + std::to_string((w >> 22) & 0xF) + "u) & 1u) != 0u";
++            std::string cond = "condition(" + u(w) + ")";
++            switch (op) {
++            case END:
++                s << "return;\n";
++                if (top && open.empty()) return;
++                pc++;
++                break;
++            case CALL: case CALLC: case CALLU: {
++                if (target + count > 4096 || calls >= 12) return bad(__LINE__, pc);
++                std::string go = op == CALL ? "true" : op == CALLU ? bit : cond;
++                s << "if (" << go << ") { // call " << target << "\n";
++                calls++;
++                seq(target, target + count, false);
++                calls--;
++                s << "}\n";
++                pc++;
++                break;
++            }
++            case IFC: case IFU: {
++                const uint32_t end = target + count;
++                if (target < pc + 1 || end > limit) return bad(__LINE__, pc);
++                s << "if (" << (op == IFC ? cond : bit) << ") {\n";
++                seq(pc + 1, target, false);
++                s << "} else {\n";
++                seq(target, end, false);
++                s << "}\n";
++                pc = end;
++                break;
++            }
++            case LOOP: {
++                const uint32_t end = target + 1;
++                if (end <= pc + 1 || end > limit) return bad(__LINE__, pc);
++                s << "{ ivec4 li = int_at(" << u((w >> 22) & 3) << "); address.z = li.y; int lstep = (li.z << 24) >> 24;\n"
++                  << "for (uint lr = 0u; lr <= uint(li.x) && lr < 256u; lr++) {\n";
++                loops++;
++                seq(pc + 1, end, false);
++                loops--;
++                s << "address.z += lstep; }\n}\n";
++                pc = end;
++                break;
++            }
++            case BREAK: case BREAKC:
++                if (loops == 0) return bad(__LINE__, pc);
++                s << "if (" << (op == BREAK ? "true" : cond) << ") break;\n";
++                pc++;
++                break;
++            case JMPC: case JMPU: {
++                if (target <= pc || target > b) return bad(__LINE__, pc);
++                std::string go = op == JMPC ? cond : (count & 1 ? "!(" + bit + ")" : "(" + bit + ")");
++                if (target <= limit) {
++                    open.push_back({target, -1, size_t(s.tellp())});
++                    s << "if (!(" << go << ")) { // jump to " << target << "\n";
++                } else {
++                    // past the end of an if open here: the flag is cleared before the
++                    // outermost of those, so it is false however this place is reached
++                    const int flag = flags++;
++                    size_t outer = 0;
++                    while (open[outer].target >= target) outer++;
++                    const std::string clear = "j" + std::to_string(flag) + " = false;\n";
++                    std::string text = s.str();
++                    text.insert(open[outer].at, clear);
++                    s.str(text);
++                    s.seekp(0, std::ios::end);
++                    for (size_t i = outer; i < open.size(); i++) open[i].at += clear.size();
++                    s << "j" << flag << " = " << go << ";\n";
++                    open.push_back({target, flag, size_t(s.tellp())});
++                    s << "if (!j" << flag << ") { // jump to " << target << "\n";
++                }
++                pc++;
++                break;
++            }
++            case NOP: case EMIT: case SETEMIT: pc++; break;
++            default:
++                arithmetic(pc);
++                pc++;
++            }
++        }
++        if (fail) return;
++        close_at(pc);
++        if (!open.empty()) bad(__LINE__, pc);
++    }
++};
++
++} // namespace
++
+ std::string translate_program(const ProgramBlock &p, uint32_t entry) {
++    if (!std::getenv("RUNTIME_NO_STRUCTURED")) {
++        Structured st{p};
++        st.seq(entry, 4096, true);
++        if (!st.fail) {
++            std::string head = "void run() {\n    begin_run();\n    uint bools = misc().x;\n";
++            for (int i = 0; i < st.flags; i++) head += "    bool j" + std::to_string(i) + " = false;\n";
++            return head + st.s.str() + "}\n";
++        }
++        if (std::getenv("RUNTIME_STATS")) std::printf("a vertex program keeps the switch (its flow does not nest: rule %d at %u), entry %u\n", st.why, st.why_pc, entry);
++    }
+     // where the flow can land: the entry, every target, the ends and backs
+     // of blocks, and after each flow instruction
+     std::set<uint32_t> labels{entry};
+@@ -302,6 +544,15 @@ std::string translate_program(const ProgramBlock &p, uint32_t entry) {
+ 
+ // the frame's text, in the cache's names: a new frame makes them all again
+ uint64_t frame_version() {
++    static const uint64_t version = hash_bytes(reinterpret_cast<const uint8_t *>(FRAME), sizeof FRAME) ^
++                                    (std::getenv("RUNTIME_NO_STRUCTURED") ? 0 : 0x5354525543543031ull); // local: structured flow, form 1
++    return version;
++}
++
++// local: the names of the form before (the switch on the program counter). A
++// shader a run before made in that form is right still, and the driver has it
++// compiled: taken where the new form's file is missing, not made again
++uint64_t frame_version_before() {
+     static const uint64_t version = hash_bytes(reinterpret_cast<const uint8_t *>(FRAME), sizeof FRAME);
+     return version;
+ }
+@@ -317,7 +568,13 @@ std::string translated_shader(const ProgramBlock &program, uint32_t entry, bool
  
  Translator::Translator(VkDevice device, MakePipeline make, bool store) : device_(device), make_(std::move(make)), store_(store) {
      unsigned n = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
 +    if (const char *e__ = std::getenv("RUNTIME_PIPELINE_THREADS")) n = std::clamp(unsigned(std::atoi(e__)), 1u, 16u);
      for (unsigned i = 0; i < n; i++) threads_.emplace_back([this] { run(); });
-+    if (!std::getenv("RUNTIME_NO_QUICK_THREAD")) threads_.emplace_back([this] { run(true); });
++    // local: the quick ones (a fragment shader each, ~100 ms at the driver) come 50-80 at once in
++    // a new place; three threads for them where the processor has the threads
++    unsigned quick = std::getenv("RUNTIME_NO_QUICK_THREAD") ? 0u : std::thread::hardware_concurrency() >= 8 ? 3u : 1u;
++    if (const char *q__ = std::getenv("RUNTIME_QUICK_THREADS")) quick = std::clamp(unsigned(std::atoi(q__)), 0u, 8u);
++    for (unsigned i = 0; i < quick; i++) threads_.emplace_back([this] { run(true); });
  }
  
  Translator::~Translator() {
-@@ -341,26 +346,195 @@ void Translator::cache_in(const std::filesystem::path &folder) {
+@@ -341,26 +598,212 @@ void Translator::cache_in(const std::filesystem::path &folder) {
      std::filesystem::create_directories(folder, error);
      std::lock_guard g(lock_);
      cache_ = folder;
@@ -950,6 +1631,13 @@ index a4f4848..5024b43 100644
 +        std::lock_guard g(lock_);
 +        if (cache_.empty()) return VK_NULL_HANDLE;
 +        file = shader_file(shader_key);
++        std::error_code missing;
++        if (!std::filesystem::exists(file, missing)) {
++            char name[40];
++            std::snprintf(name, sizeof name, "%016llx.spv",
++                          (unsigned long long)(shader_key ^ frame_version_before() ^ (store_ ? 0 : 0x4E4F53544F524531ull)));
++            file = cache_ / name;
++        }
 +    }
 +    std::vector<uint32_t> words;
 +    if (FILE *f = open_file(file, "rb")) {
@@ -997,16 +1685,26 @@ index a4f4848..5024b43 100644
 +    }
 +    std::vector<Listed> list;
 +    const uint64_t format = frame_version() ^ (store_ ? 0 : 0x4E4F53544F524531ull) ^ sizeof(Listed);
-+    bool stale = false;
++    const uint64_t format_before = frame_version_before() ^ (store_ ? 0 : 0x4E4F53544F524531ull) ^ sizeof(Listed);
++    bool stale = false, before = false;
 +    if (FILE *f = open_file(file, "rb")) {
 +        uint64_t has = 0;
-+        if (std::fread(&has, sizeof has, 1, f) == 1 && has == format) {
++        if (std::fread(&has, sizeof has, 1, f) == 1 && (has == format || has == format_before)) {
++            before = has != format;
 +            Listed l;
 +            while (std::fread(&l, sizeof l, 1, f) == 1) list.push_back(l);
 +        } else {
 +            stale = true;
 +        }
 +        std::fclose(f);
++    }
++    // local: the form before's list, kept under this form's name
++    if (before) {
++        if (FILE *f = open_file(file, "wb")) {
++            std::fwrite(&format, sizeof format, 1, f);
++            if (!list.empty()) std::fwrite(list.data(), sizeof(Listed), list.size(), f);
++            std::fclose(f);
++        }
 +    }
 +    // another frame's: its shaders are not these, the list starts again
 +    if (stale) {
@@ -1123,7 +1821,7 @@ index a4f4848..5024b43 100644
  }
  
  VkPipeline Translator::specialized(uint64_t shader_key, uint64_t key, bool has_depth, const Shape &shape, uint64_t shape_hash,
-@@ -368,13 +542,38 @@ VkPipeline Translator::specialized(uint64_t shader_key, uint64_t key, bool has_d
+@@ -368,13 +811,38 @@ VkPipeline Translator::specialized(uint64_t shader_key, uint64_t key, bool has_d
      std::unique_lock g(lock_);
      const std::tuple<uint64_t, uint64_t, uint64_t> which{shader_key, key, shape_hash};
      auto pipe = pipelines_.find(which);
@@ -1164,7 +1862,7 @@ index a4f4848..5024b43 100644
      }
      if (!wait) return VK_NULL_HANDLE;
      made_.wait(g, [&] { return stop_ || pipelines_[which] || failed_.count(which); });
-@@ -417,7 +616,7 @@ void step_back() {
+@@ -417,7 +885,7 @@ void step_back() {
  
  } // namespace
  
@@ -1173,7 +1871,7 @@ index a4f4848..5024b43 100644
      step_back();
      Spirv spirv;
      const char *dump = std::getenv("RUNTIME_DUMP_SHADERS");
-@@ -425,11 +624,27 @@ void Translator::run() {
+@@ -425,26 +893,48 @@ void Translator::run() {
          Work work;
          {
              std::unique_lock g(lock_);
@@ -1205,7 +1903,31 @@ index a4f4848..5024b43 100644
          }
          if (work.program) {
              // made before, in another run
-@@ -503,11 +718,26 @@ void Translator::run() {
+-            std::filesystem::path file;
++            std::filesystem::path file, from;
+             {
+                 std::lock_guard g(lock_);
+                 if (!cache_.empty()) {
+                     char name[40];
+                     std::snprintf(name, sizeof name, "%016llx.spv", (unsigned long long)(work.shader_key ^ frame_version() ^ (store_ ? 0 : 0x4E4F53544F524531ull)));
+                     file = cache_ / name;
++                    from = file;
++                    std::error_code missing;
++                    if (!std::filesystem::exists(file, missing)) {
++                        std::snprintf(name, sizeof name, "%016llx.spv", (unsigned long long)(work.shader_key ^ frame_version_before() ^ (store_ ? 0 : 0x4E4F53544F524531ull)));
++                        if (std::filesystem::exists(cache_ / name, missing)) from = cache_ / name;
++                    }
+                 }
+             }
+             std::vector<uint32_t> words;
+-            if (!file.empty()) {
+-                if (FILE *f = open_file(file, "rb")) {
++            if (!from.empty()) {
++                if (FILE *f = open_file(from, "rb")) {
+                     std::fseek(f, 0, SEEK_END);
+                     long size = std::ftell(f);
+                     std::fseek(f, 0, SEEK_SET);
+@@ -503,11 +993,26 @@ void Translator::run() {
              std::lock_guard g(lock_);
              module = shaders_[work.shader_key].module;
          }
